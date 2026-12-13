@@ -1,0 +1,4 @@
+experiment,aggressor_replicas,measurement_type,latency_avg_ms,latency_median_ms,latency_p95_ms,latency_max_ms,cpu_pressure_avg10,detected
+baseline,0,50_request_benchmark,49.43,50.14,60.06,61.00,,false
+interference,24,live_monitor_3_request_median,,236.61,,,2.30,true
+mitigation,8,50_request_benchmark,64.73,63.67,72.17,196.60,0.00,false

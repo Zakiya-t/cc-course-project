@@ -1,0 +1,75 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: iarm-agent-sa
+  namespace: iarm-workloads
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: iarm-agent-role
+  namespace: iarm-workloads
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/exec", "services"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "deployments/scale"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: iarm-agent-binding
+  namespace: iarm-workloads
+subjects:
+  - kind: ServiceAccount
+    name: iarm-agent-sa
+    namespace: iarm-workloads
+roleRef:
+  kind: Role
+  name: iarm-agent-role
+  apiGroup: rbac.authorization.k8s.io
+---
+# Self-healing single-agent pattern:
+# Kubernetes Deployment + livenessProbe restarts the active agent automatically on crash.
+# If 2 replicas are run with a Lease lock, one stays hot-standby as HA failover.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: iarm-controller-agent
+  namespace: iarm-workloads
+  labels:
+    app: iarm-controller-agent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: iarm-controller-agent
+  template:
+    metadata:
+      labels:
+        app: iarm-controller-agent
+    spec:
+      serviceAccountName: iarm-agent-sa
+      priorityClassName: iarm-victim-high
+      containers:
+        - name: iarm-agent
+          image: iarm-agent:v1
+          imagePullPolicy: IfNotPresent
+          livenessProbe:
+            exec:
+              command: ["python", "-c", "import pathlib, time; p=pathlib.Path('/tmp/iarm_heartbeat'); assert time.time()-p.stat().st_mtime < 30"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"

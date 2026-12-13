@@ -1,0 +1,40 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: iarm-network-aggressor
+  namespace: iarm-workloads
+  labels:
+    app: iarm-network-aggressor
+    iarm.dev/role: aggressor
+    iarm.dev/resource: network
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: iarm-network-aggressor
+  template:
+    metadata:
+      labels:
+        app: iarm-network-aggressor
+        iarm.dev/role: aggressor
+        iarm.dev/resource: network
+    spec:
+      priorityClassName: iarm-aggressor-low
+      nodeSelector:
+        iarm.dev/worker: two
+      containers:
+        - name: network-aggressor
+          image: iarm-network-aggressor:v1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: TARGET_HOST
+              value: "iarm-victim.iarm-workloads.svc.cluster.local"
+            - name: TARGET_PORT
+              value: "8000"
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "500m"
+              memory: "128Mi"

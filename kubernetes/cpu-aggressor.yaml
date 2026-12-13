@@ -1,0 +1,34 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: iarm-cpu-aggressor
+  namespace: iarm-workloads
+  labels:
+    app: iarm-cpu-aggressor
+    iarm.dev/role: aggressor
+    iarm.dev/resource: cpu
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: iarm-cpu-aggressor
+  template:
+    metadata:
+      labels:
+        app: iarm-cpu-aggressor
+        iarm.dev/role: aggressor
+        iarm.dev/resource: cpu
+    spec:
+      nodeSelector:
+        iarm.dev/worker: two
+      containers:
+        - name: cpu-aggressor
+          image: iarm-cpu-aggressor:v1
+          imagePullPolicy: IfNotPresent
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "128Mi"
+            limits:
+              cpu: "1000m"
+              memory: "256Mi"

@@ -1,0 +1,15 @@
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: iarm-victim-high
+value: 100000
+globalDefault: false
+description: "High priority class for latency-sensitive victim workloads."
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: iarm-aggressor-low
+value: 1000
+globalDefault: false
+description: "Low priority class for background / batch aggressor workloads."

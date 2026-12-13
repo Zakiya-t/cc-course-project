@@ -1,0 +1,35 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: iarm-disk-aggressor
+  namespace: iarm-workloads
+  labels:
+    app: iarm-disk-aggressor
+    iarm.dev/role: aggressor
+    iarm.dev/resource: disk
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: iarm-disk-aggressor
+  template:
+    metadata:
+      labels:
+        app: iarm-disk-aggressor
+        iarm.dev/role: aggressor
+        iarm.dev/resource: disk
+    spec:
+      priorityClassName: iarm-aggressor-low
+      nodeSelector:
+        iarm.dev/worker: two
+      containers:
+        - name: disk-aggressor
+          image: iarm-disk-aggressor:v1
+          imagePullPolicy: IfNotPresent
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"

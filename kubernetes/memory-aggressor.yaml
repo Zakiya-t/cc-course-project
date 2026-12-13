@@ -1,0 +1,35 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: iarm-memory-aggressor
+  namespace: iarm-workloads
+  labels:
+    app: iarm-memory-aggressor
+    iarm.dev/role: aggressor
+    iarm.dev/resource: memory
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: iarm-memory-aggressor
+  template:
+    metadata:
+      labels:
+        app: iarm-memory-aggressor
+        iarm.dev/role: aggressor
+        iarm.dev/resource: memory
+    spec:
+      priorityClassName: iarm-aggressor-low
+      nodeSelector:
+        iarm.dev/worker: two
+      containers:
+        - name: memory-aggressor
+          image: iarm-memory-aggressor:v1
+          imagePullPolicy: IfNotPresent
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "192Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
