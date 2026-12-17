@@ -1,9 +1,15 @@
+import os
+import sys
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from detector import CPUInterferenceDetector, MultiResourceInterferenceDetector
 from reasoner import InterferenceReasoner
 from mitigator import MitigationPlanner
 from agent import IARMAgent
 from dashboard import DashboardController, api_agent_start, api_agent_stop, api_status, index
+from traffic_generator import ContinuousTrafficGenerator
 
 
 class FakeExecutor:
@@ -185,12 +191,15 @@ class TestDashboardAPI(unittest.TestCase):
 
     def test_dashboard_html_and_simulation_lifecycle(self):
         html = index()
-        self.assertIn("IARM: Interference-Aware Multi-Resource Optimization Agent", html)
+        self.assertIn("IARM: ShopPulse E-Commerce Multi-Resource Agent", html)
 
         dc = DashboardController()
         st = dc.start_agent(mode="simulate")
         self.assertEqual(st["mode"], "simulate")
         self.assertTrue(st["agent"]["running"])
+        time.sleep(0.2)
+        st_after = dc.status()
+        self.assertGreater(st_after["traffic"]["total_requests"], 0)
 
         trig = dc.trigger_scenario("disk")
         self.assertIn("DISK", trig["last_trigger_message"])
@@ -202,6 +211,80 @@ class TestDashboardAPI(unittest.TestCase):
         sim_res = api_agent_start(mode="simulate")
         self.assertEqual(sim_res["mode"], "simulate")
         api_agent_stop()
+
+
+class TestShopPulseECommerceAndTraffic(unittest.TestCase):
+
+    def test_traffic_generator_snapshot_structure(self):
+        gen = ContinuousTrafficGenerator(workers=1)
+        snap = gen.snapshot()
+        self.assertFalse(snap["running"])
+        self.assertIn("rps", snap)
+        self.assertIn("p95_latency_ms", snap)
+        self.assertIn("endpoint_mix", snap)
+
+    def test_four_microservices_with_separate_databases(self):
+        import importlib.util
+
+        services_root = Path(__file__).resolve().parent.parent / "services"
+
+        def _load(mod_name, rel_path):
+            spec = importlib.util.spec_from_file_location(mod_name, str(services_root / rel_path))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["DATABASE_URL"] = f"sqlite:///{Path(tmpdir) / 'products.db'}"
+            prod_mod = _load("products_app", "products_service/app.py")
+            prod_mod.init_db()
+
+            os.environ["DATABASE_URL"] = f"sqlite:///{Path(tmpdir) / 'payments.db'}"
+            os.environ["PAYMENT_AUDIT_LOG"] = str(Path(tmpdir) / "pay_audit.log")
+            pay_mod = _load("payment_app", "payment_service/app.py")
+            pay_mod.init_db()
+
+            os.environ["DATABASE_URL"] = f"sqlite:///{Path(tmpdir) / 'orders.db'}"
+            ord_mod = _load("orders_app", "orders_service/app.py")
+            ord_mod.init_db()
+
+            os.environ["DATABASE_URL"] = f"sqlite:///{Path(tmpdir) / 'ledger.db'}"
+            led_mod = _load("ledger_app", "ledger_analytics_service/app.py")
+            led_mod.init_db()
+
+            def fake_post(url, payload):
+                if url.endswith("/products/reserve"):
+                    return prod_mod.reserve_stock(prod_mod.ReserveRequest(**payload))
+                if url.endswith("/payments/charge"):
+                    return pay_mod.charge_payment(pay_mod.ChargeRequest(**payload))
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            ord_mod._post_json = fake_post
+
+            prods = prod_mod.list_products(limit=5)
+            self.assertEqual(prods["count"], 5)
+
+            order_res = ord_mod.create_order(
+                ord_mod.OrderRequest(product_id=1, quantity=2, customer_name="bob")
+            )
+            self.assertEqual(order_res["status"], "CONFIRMED")
+            self.assertTrue(order_res["payment_id"].startswith("PAY-"))
+
+            led_entry = led_mod.record_ledger(
+                led_mod.LedgerEntryRequest(
+                    order_id=order_res["order_id"],
+                    customer_name="bob",
+                    amount=order_res["total_amount"],
+                )
+            )
+            self.assertTrue(led_entry["entry_id"].startswith("LDG-"))
+            self.assertGreaterEqual(led_mod.list_ledger(limit=5)["count"], 1)
+
+            orders_list = ord_mod.list_orders(limit=5)
+            self.assertEqual(orders_list["count"], 1)
+
+            pays_list = pay_mod.list_payments(limit=5)
+            self.assertEqual(pays_list["count"], 1)
 
 
 if __name__ == "__main__":

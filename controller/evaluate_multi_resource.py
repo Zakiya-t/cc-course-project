@@ -1,9 +1,10 @@
 """
 End-to-end Multi-Resource Evaluation Runner for IARM.
 Runs the real MultiResourceInterferenceDetector, InterferenceReasoner,
-MitigationPlanner, and IARMAgent across 6 scenarios (Baseline, CPU, Memory,
-Disk I/O, Network, Multi-Resource CPU+Disk, and Escalation Fallback) and
-writes results/multi_resource_results.csv.
+MitigationPlanner, and IARMAgent across 6 scenarios (CPU, Memory, Disk I/O,
+Network, Multi-Resource CPU+Disk, and Escalation Fallback) with
+ledger-analytics-service acting as the contending business microservice,
+and writes results/multi_resource_results.csv.
 """
 
 import csv
@@ -21,15 +22,12 @@ from reasoner import InterferenceReasoner
 
 
 class SimCluster:
-    """Simulated Kubernetes deployment state responding to mitigator actions."""
+    """Simulated Kubernetes deployment state for ledger-analytics-service."""
 
     def __init__(self, scenario):
-        self.scenario = scenario
+        self.scenario = set(scenario)
         self.replicas = {
-            "iarm-cpu-aggressor": 12 if "cpu" in scenario else 0,
-            "iarm-memory-aggressor": 8 if "memory" in scenario else 0,
-            "iarm-disk-aggressor": 8 if "disk" in scenario else 0,
-            "iarm-network-aggressor": 8 if "network" in scenario else 0,
+            "ledger-analytics-service": 1 if self.scenario else 0,
         }
         self.throttled = set()
         self.isolated = set()
@@ -38,10 +36,10 @@ class SimCluster:
     def get_deployment(self, name):
         return {
             "spec": {
-                "replicas": self.replicas.get(name, 8),
+                "replicas": self.replicas.get(name, 1),
                 "template": {
                     "spec": {
-                        "containers": [{"name": name.replace("iarm-", "")}]
+                        "containers": [{"name": name}]
                     }
                 },
             }
@@ -63,96 +61,65 @@ class SimCluster:
         self.actions_taken.append(("scale", name, replicas))
 
     def observe(self):
-        # Compute realistic victim latency and resource counters from active aggressors
-        cpu_active = self.replicas["iarm-cpu-aggressor"]
-        mem_active = self.replicas["iarm-memory-aggressor"]
-        disk_active = self.replicas["iarm-disk-aggressor"]
-        net_active = self.replicas["iarm-network-aggressor"]
+        active = self.replicas.get("ledger-analytics-service", 0)
+        isolated = "ledger-analytics-service" in self.isolated
+        throttled = "ledger-analytics-service" in self.throttled
 
-        # If isolated off victim node, co-location drops to 0
-        cpu_coloc = 0 if "iarm-cpu-aggressor" in self.isolated else cpu_active
-        mem_coloc = 0 if "iarm-memory-aggressor" in self.isolated else mem_active
-        disk_coloc = 0 if "iarm-disk-aggressor" in self.isolated else disk_active
-        net_coloc = 0 if "iarm-network-aggressor" in self.isolated else net_active
+        coloc_count = 0 if (isolated or active == 0) else active
 
-        # Throttling reduces per-pod contention unless scenario forces escalation
-        cpu_factor = 0.12 if "iarm-cpu-aggressor" in self.throttled else 1.0
-        mem_factor = 0.30 if "iarm-memory-aggressor" in self.throttled else 1.0
+        cpu_on = "cpu" in self.scenario and coloc_count > 0
+        mem_on = "memory" in self.scenario and coloc_count > 0
+        disk_on = "disk" in self.scenario and coloc_count > 0
+        net_on = "network" in self.scenario and coloc_count > 0
+
+        cpu_factor = 0.08 if throttled else 1.0
+        mem_factor = 0.25 if throttled else 1.0
         disk_factor = (
             0.85
-            if ("escalate" in self.scenario and "iarm-disk-aggressor" in self.throttled)
-            else (0.20 if "iarm-disk-aggressor" in self.throttled else 1.0)
+            if ("escalate" in self.scenario and throttled)
+            else (0.18 if throttled else 1.0)
         )
-        net_factor = 0.15 if "iarm-network-aggressor" in self.throttled else 1.0
+        net_factor = 0.15 if throttled else 1.0
 
-        cpu_pct = cpu_coloc * 75.0 * cpu_factor
+        cpu_pct = (880.0 * cpu_factor) if cpu_on else (18.0 if coloc_count else 0.0)
         cpu_psi = min(60.0, cpu_pct / 25.0)
 
-        mem_ratio = 0.96 * mem_factor if mem_coloc > 0 else 0.18
-        mem_psi = 18.0 * mem_factor if mem_coloc > 0 else 0.0
-        mem_faults = int(14 * mem_factor) if mem_coloc > 0 else 0
+        mem_ratio = (0.94 * mem_factor) if mem_on else (0.22 if coloc_count else 0.0)
+        mem_psi = (18.0 * mem_factor) if mem_on else 0.0
+        mem_faults = int(14 * mem_factor) if mem_on else 0
 
-        disk_mb_s = disk_coloc * 9.5 * disk_factor
-        disk_iops = disk_coloc * 140.0 * disk_factor
+        disk_mb_s = (78.0 * disk_factor) if disk_on else 0.0
+        disk_iops = (1150.0 * disk_factor) if disk_on else 0.0
         disk_psi = min(55.0, disk_mb_s * 0.45)
 
-        net_mb_s = net_coloc * 14.0 * net_factor
-        net_drops = int(6 * net_factor) if net_coloc > 0 else 0
+        net_mb_s = (115.0 * net_factor) if net_on else 0.0
+        net_drops = int(6 * net_factor) if net_on else 0
 
         base_latency = 49.5
         latency_ms = (
             base_latency
-            + cpu_pct * 0.22
+            + (cpu_pct * 0.22 if cpu_on else 0.0)
             + (145.0 if mem_ratio > 0.7 else 10.0 * mem_ratio)
-            + disk_mb_s * 2.6
+            + disk_mb_s * 2.5
             + net_mb_s * 1.45
         )
 
         profiles = []
-        if cpu_coloc:
+        if coloc_count > 0:
             profiles.append({
-                "deployment": "iarm-cpu-aggressor",
-                "colocated_count": cpu_coloc,
+                "deployment": "ledger-analytics-service",
+                "colocated_count": coloc_count,
                 "cpu_percent": cpu_pct,
-                "memory_ratio": 0.25,
-                "disk_mb_s": 0.1,
-                "net_mb_s": 0.1,
-            })
-        if mem_coloc:
-            profiles.append({
-                "deployment": "iarm-memory-aggressor",
-                "colocated_count": mem_coloc,
-                "cpu_percent": 15.0,
                 "memory_ratio": mem_ratio,
-                "disk_mb_s": 0.2,
-                "net_mb_s": 0.1,
-            })
-        if disk_coloc:
-            profiles.append({
-                "deployment": "iarm-disk-aggressor",
-                "colocated_count": disk_coloc,
-                "cpu_percent": 18.0,
-                "memory_ratio": 0.2,
                 "disk_mb_s": disk_mb_s,
-                "net_mb_s": 0.1,
-            })
-        if net_coloc:
-            profiles.append({
-                "deployment": "iarm-network-aggressor",
-                "colocated_count": net_coloc,
-                "cpu_percent": 12.0,
-                "memory_ratio": 0.15,
-                "disk_mb_s": 0.1,
                 "net_mb_s": net_mb_s,
             })
 
-        total_coloc = cpu_coloc + mem_coloc + disk_coloc + net_coloc
-
         return {
             "latency_ms": round(latency_ms, 2),
-            "colocated": total_coloc > 0,
+            "colocated": coloc_count > 0,
             "victim_node": "iarm-worker2",
-            "colocated_aggressors": total_coloc,
+            "colocated_aggressors": coloc_count,
             "cpu": {"aggressor_cpu_percent": cpu_pct, "pressure_avg10": cpu_psi},
             "memory": {
                 "aggressor_memory_ratio": mem_ratio,

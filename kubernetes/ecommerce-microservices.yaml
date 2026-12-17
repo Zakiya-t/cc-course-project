@@ -1,0 +1,292 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: products-service
+  namespace: iarm-workloads
+  labels:
+    app: products-service
+    iarm.dev/role: foreground
+    iarm.dev/tier: critical
+    iarm.dev/domain: ecommerce
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: products-service
+  template:
+    metadata:
+      labels:
+        app: products-service
+        iarm.dev/role: foreground
+        iarm.dev/tier: critical
+        iarm.dev/domain: ecommerce
+    spec:
+      priorityClassName: iarm-victim-high
+      nodeSelector:
+        iarm.dev/worker: two
+      containers:
+        - name: products-service
+          image: iarm-products-service:v1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: DATABASE_URL
+              value: "postgresql://postgres:postgres@products-db:5432/products"
+          ports:
+            - containerPort: 8001
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "96Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: products-service
+  namespace: iarm-workloads
+spec:
+  selector:
+    app: products-service
+  ports:
+    - port: 8001
+      targetPort: 8001
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment-service
+  namespace: iarm-workloads
+  labels:
+    app: payment-service
+    iarm.dev/role: foreground
+    iarm.dev/tier: critical
+    iarm.dev/domain: ecommerce
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: payment-service
+  template:
+    metadata:
+      labels:
+        app: payment-service
+        iarm.dev/role: foreground
+        iarm.dev/tier: critical
+        iarm.dev/domain: ecommerce
+    spec:
+      priorityClassName: iarm-victim-high
+      nodeSelector:
+        iarm.dev/worker: two
+      containers:
+        - name: payment-service
+          image: iarm-payment-service:v1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: DATABASE_URL
+              value: "postgresql://postgres:postgres@payments-db:5432/payments"
+          ports:
+            - containerPort: 8003
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "96Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: payment-service
+  namespace: iarm-workloads
+spec:
+  selector:
+    app: payment-service
+  ports:
+    - port: 8003
+      targetPort: 8003
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-service
+  namespace: iarm-workloads
+  labels:
+    app: orders-service
+    iarm.dev/role: foreground
+    iarm.dev/tier: critical
+    iarm.dev/domain: ecommerce
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orders-service
+  template:
+    metadata:
+      labels:
+        app: orders-service
+        iarm.dev/role: foreground
+        iarm.dev/tier: critical
+        iarm.dev/domain: ecommerce
+    spec:
+      priorityClassName: iarm-victim-high
+      nodeSelector:
+        iarm.dev/worker: two
+      containers:
+        - name: orders-service
+          image: iarm-orders-service:v1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: DATABASE_URL
+              value: "postgresql://postgres:postgres@orders-db:5432/orders"
+            - name: PRODUCTS_URL
+              value: "http://products-service:8001"
+            - name: PAYMENT_URL
+              value: "http://payment-service:8003"
+            - name: LEDGER_URL
+              value: "http://ledger-analytics-service:8004"
+          ports:
+            - containerPort: 8002
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "96Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders-service
+  namespace: iarm-workloads
+spec:
+  selector:
+    app: orders-service
+  ports:
+    - port: 8002
+      targetPort: 8002
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledger-analytics-service
+  namespace: iarm-workloads
+  labels:
+    app: ledger-analytics-service
+    iarm.dev/role: business
+    iarm.dev/tier: batchable
+    iarm.dev/domain: ecommerce
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ledger-analytics-service
+  template:
+    metadata:
+      labels:
+        app: ledger-analytics-service
+        iarm.dev/role: business
+        iarm.dev/tier: batchable
+        iarm.dev/domain: ecommerce
+    spec:
+      priorityClassName: iarm-aggressor-low
+      nodeSelector:
+        iarm.dev/worker: two
+      containers:
+        - name: ledger-analytics-service
+          image: iarm-ledger-analytics-service:v1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: DATABASE_URL
+              value: "postgresql://postgres:postgres@ledger-db:5432/ledger"
+            - name: GATEWAY_HOST
+              value: "api-gateway.iarm-workloads.svc.cluster.local"
+            - name: GATEWAY_PORT
+              value: "8000"
+          ports:
+            - containerPort: 8004
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "16000m"
+              memory: "900Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledger-analytics-service
+  namespace: iarm-workloads
+spec:
+  selector:
+    app: ledger-analytics-service
+  ports:
+    - port: 8004
+      targetPort: 8004
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-gateway
+  namespace: iarm-workloads
+  labels:
+    app: api-gateway
+    iarm.dev/role: foreground
+    iarm.dev/tier: critical
+    iarm.dev/entry: gateway
+    iarm.dev/domain: ecommerce
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: api-gateway
+  template:
+    metadata:
+      labels:
+        app: api-gateway
+        iarm.dev/role: foreground
+        iarm.dev/tier: critical
+        iarm.dev/entry: gateway
+        iarm.dev/domain: ecommerce
+    spec:
+      priorityClassName: iarm-victim-high
+      nodeSelector:
+        iarm.dev/worker: two
+      containers:
+        - name: api-gateway
+          image: iarm-api-gateway:v1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PRODUCTS_URL
+              value: "http://products-service:8001"
+            - name: ORDERS_URL
+              value: "http://orders-service:8002"
+            - name: PAYMENT_URL
+              value: "http://payment-service:8003"
+            - name: LEDGER_URL
+              value: "http://ledger-analytics-service:8004"
+          ports:
+            - containerPort: 8000
+          resources:
+            requests:
+              cpu: "150m"
+              memory: "96Mi"
+            limits:
+              cpu: "1000m"
+              memory: "256Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-gateway
+  namespace: iarm-workloads
+spec:
+  selector:
+    app: api-gateway
+  ports:
+    - port: 8000
+      targetPort: 8000

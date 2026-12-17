@@ -91,8 +91,8 @@ class MitigationPlanner:
         else:
             self.escalation_history.pop(deployment, None)
 
-    def plan_action(self, reasoning, current_replicas=24, container_name=None):
-        deployment = reasoning.get("culprit_deployment") or "iarm-cpu-aggressor"
+    def plan_action(self, reasoning, current_replicas=1, container_name=None):
+        deployment = reasoning.get("culprit_deployment") or "ledger-analytics-service"
         resource = reasoning.get("primary_resource", "CPU")
         level = self._next_level(deployment)
 
@@ -284,7 +284,7 @@ class MitigationPlanner:
         }
 
     def execute(self, reasoning):
-        deployment = reasoning.get("culprit_deployment") or "iarm-cpu-aggressor"
+        deployment = reasoning.get("culprit_deployment") or "ledger-analytics-service"
         dep_obj = self.executor.get_deployment(deployment)
         current_replicas = dep_obj.get("spec", {}).get("replicas", 1)
         containers = (

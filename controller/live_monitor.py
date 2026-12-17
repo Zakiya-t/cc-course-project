@@ -11,10 +11,13 @@ from detector import CPUInterferenceDetector
 
 NAMESPACE = "iarm-workloads"
 VICTIM_SELECTOR = "app=iarm-victim"
+GATEWAY_SELECTOR = "iarm.dev/entry=gateway"
+FOREGROUND_SELECTOR = "iarm.dev/role=foreground"
+BATCHABLE_SELECTOR = "iarm.dev/tier=batchable"
 AGGRESSOR_SELECTOR = "app=iarm-cpu-aggressor"
 MULTI_AGGRESSOR_SELECTOR = "iarm.dev/role=aggressor"
 VICTIM_URL = "http://localhost:8000/work?iterations=1000000"
-MULTI_VICTIM_URL = "http://localhost:8000/work/all"
+MULTI_VICTIM_URL = "http://localhost:8000/api/products?limit=25"
 
 SAMPLE_INTERVAL = 3
 LATENCY_SAMPLES = 3
@@ -77,11 +80,33 @@ def get_pods(selector):
 
 
 def get_all_aggressor_pods():
+    """Dynamically discover co-located batchable business services (or legacy aggressors)."""
     by_name = {}
-    for selector in (MULTI_AGGRESSOR_SELECTOR, AGGRESSOR_SELECTOR):
+    for selector in (BATCHABLE_SELECTOR, MULTI_AGGRESSOR_SELECTOR, AGGRESSOR_SELECTOR):
         for pod in get_pods(selector):
             by_name[pod["metadata"]["name"]] = pod
     return list(by_name.values())
+
+
+def get_victim_entry_pods():
+    pods = get_pods(GATEWAY_SELECTOR)
+    if pods:
+        return pods
+    return get_pods(VICTIM_SELECTOR)
+
+
+def get_foreground_pods():
+    by_name = {}
+    for selector in (FOREGROUND_SELECTOR, VICTIM_SELECTOR):
+        for pod in get_pods(selector):
+            by_name[pod["metadata"]["name"]] = pod
+    return list(by_name.values())
+
+
+def get_victim_service_name():
+    if get_pods(GATEWAY_SELECTOR):
+        return "svc/api-gateway"
+    return "svc/iarm-victim"
 
 
 def read_cpu_usage(pod):
@@ -322,14 +347,18 @@ def sample_aggressor_cpu():
 
 
 def collect_multi_resource_observation(victim_url=MULTI_VICTIM_URL):
-    """Collect a unified 4-resource observation for MultiResourceInterferenceDetector."""
-    victims = get_pods(VICTIM_SELECTOR)
-    if len(victims) != 1:
-        raise RuntimeError(f"Expected one running victim, found {len(victims)}")
+    """Collect a unified 4-resource observation dynamically across microservices."""
+    victims = get_victim_entry_pods()
+    if not victims:
+        raise RuntimeError("No running victim/gateway pod found in namespace.")
     victim = victims[0]
 
     aggressors = get_all_aggressor_pods()
     victim_node, colocated = get_colocation(victim, aggressors)
+    fg_pods = [
+        p for p in get_foreground_pods()
+        if p.get("spec", {}).get("nodeName") == victim_node
+    ] or [victim]
 
     try:
         latency_ms = measure_latency(victim_url)
@@ -353,12 +382,12 @@ def collect_multi_resource_observation(victim_url=MULTI_VICTIM_URL):
                     pass
         return results
 
-    v_snap_1 = read_pod_cgroup_snapshot(victim)
+    fg_first = _sample_pod_map(fg_pods)
     first = _sample_pod_map(colocated)
 
     time.sleep(SAMPLE_INTERVAL)
 
-    v_snap_2 = read_pod_cgroup_snapshot(victim)
+    fg_second = _sample_pod_map(fg_pods)
     second_pods = [
         pod for pod in get_all_aggressor_pods()
         if pod["metadata"]["name"] in first
@@ -371,7 +400,22 @@ def collect_multi_resource_observation(victim_url=MULTI_VICTIM_URL):
     total_disk_mb_s = 0.0
     total_disk_iops = 0.0
     total_net_mb_s = 0.0
-    total_net_drops = max(0, v_snap_2["net_drops"] - v_snap_1["net_drops"])
+
+    # Aggregate PSI & faults across all foreground microservice pods on victim_node
+    max_cpu_psi = 0.0
+    max_mem_psi = 0.0
+    max_io_psi = 0.0
+    fg_majfault_delta = 0
+    total_net_drops = 0
+
+    for name, (_p, s2) in fg_second.items():
+        max_cpu_psi = max(max_cpu_psi, s2["cpu_psi_avg10"])
+        max_mem_psi = max(max_mem_psi, s2["mem_psi_avg10"])
+        max_io_psi = max(max_io_psi, s2["io_psi_avg10"])
+        if name in fg_first:
+            s1 = fg_first[name][1]
+            fg_majfault_delta += max(0, s2["mem_majfault"] - s1["mem_majfault"])
+            total_net_drops += max(0, s2["net_drops"] - s1["net_drops"])
 
     by_deployment = {}
     for name, (pod, s1) in first.items():
@@ -418,19 +462,20 @@ def collect_multi_resource_observation(victim_url=MULTI_VICTIM_URL):
         "colocated": len(colocated) > 0,
         "victim_node": victim_node,
         "colocated_aggressors": len(colocated),
+        "foreground_pods_monitored": len(fg_pods),
         "cpu": {
             "aggressor_cpu_percent": total_cpu_pct,
-            "pressure_avg10": v_snap_2["cpu_psi_avg10"],
+            "pressure_avg10": max_cpu_psi,
         },
         "memory": {
             "aggressor_memory_ratio": max_mem_ratio,
-            "pressure_avg10": v_snap_2["mem_psi_avg10"],
-            "victim_major_faults_delta": max(0, v_snap_2["mem_majfault"] - v_snap_1["mem_majfault"]),
+            "pressure_avg10": max_mem_psi,
+            "victim_major_faults_delta": fg_majfault_delta,
         },
         "disk": {
             "aggressor_disk_mb_s": total_disk_mb_s,
             "aggressor_iops": total_disk_iops,
-            "pressure_avg10": v_snap_2["io_psi_avg10"],
+            "pressure_avg10": max_io_psi,
         },
         "network": {
             "aggressor_net_mb_s": total_net_mb_s,

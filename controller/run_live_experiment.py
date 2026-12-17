@@ -1,14 +1,15 @@
 """
 Live Kind Kubernetes Multi-Resource Experiment Runner.
-Runs IARMAgent against real Kubernetes pods for Baseline, CPU, and Network
-interference (including live fallback escalation when Level 1 cannot mitigate),
-and saves results/live_multi_resource_experiment.csv.
+Runs IARMAgent against the real ShopPulse 4-microservice + 4-Postgres-DB
+Kubernetes deployment for Baseline, Ledger CPU Analytics, and Ledger Network
+Sync (including fallback escalation), and saves results/live_multi_resource_experiment.csv.
 """
 
 import csv
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 CONTROLLER_DIR = Path(__file__).resolve().parent
@@ -20,6 +21,7 @@ from detector import MultiResourceInterferenceDetector
 from live_monitor import NAMESPACE, collect_multi_resource_observation
 from mitigator import MitigationPlanner
 from reasoner import InterferenceReasoner
+from traffic_generator import ContinuousTrafficGenerator
 
 
 def kubectl(*args):
@@ -34,28 +36,33 @@ def kubectl(*args):
     return result.stdout.strip()
 
 
-def reset_deployments():
-    for dep in (
-        "iarm-cpu-aggressor",
-        "iarm-memory-aggressor",
-        "iarm-disk-aggressor",
-        "iarm-network-aggressor",
-    ):
-        kubectl("scale", f"deployment/{dep}", "-n", NAMESPACE, "--replicas=0")
+def reset_ledger():
+    try:
+        req = urllib.request.Request("http://localhost:8000/api/ledger/jobs/stop", method="POST")
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            resp.read()
+    except Exception:
+        pass
+    kubectl("scale", "deployment/ledger-analytics-service", "-n", NAMESPACE, "--replicas=1")
     kubectl(
-        "patch", "deployment", "iarm-cpu-aggressor", "-n", NAMESPACE,
+        "patch", "deployment", "ledger-analytics-service", "-n", NAMESPACE,
         "--type=strategic",
-        "-p", '{"spec":{"template":{"spec":{"nodeSelector":{"iarm.dev/worker":"two"},"containers":[{"name":"cpu-aggressor","resources":{"requests":{"cpu":"500m"},"limits":{"cpu":"1000m"}}}]}}}}',
+        "-p", '{"spec":{"template":{"spec":{"nodeSelector":{"iarm.dev/worker":"two"},"containers":[{"name":"ledger-analytics-service","resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"16000m","memory":"900Mi"}}}]}}}}',
     )
-    kubectl(
-        "patch", "deployment", "iarm-network-aggressor", "-n", NAMESPACE,
-        "--type=strategic",
-        "-p", '{"spec":{"template":{"spec":{"nodeSelector":{"iarm.dev/worker":"two"}}}}}',
-    )
-    time.sleep(3)
+    kubectl("rollout", "status", "deployment/ledger-analytics-service", "-n", NAMESPACE, "--timeout=90s")
+    time.sleep(2)
 
 
-def run_phase(phase_name, victim_url, max_windows, stop_on_recover=True, slo_ms=110.0):
+def start_ledger_job(mode, workers):
+    req = urllib.request.Request(
+        f"http://localhost:8000/api/ledger/jobs/start?mode={mode}&workers={workers}",
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return resp.read().decode()
+
+
+def run_phase(phase_name, victim_url, max_windows, stop_on_recover=True, slo_ms=140.0):
     agent = IARMAgent(
         detector=MultiResourceInterferenceDetector(
             latency_slo_ms=slo_ms,
@@ -102,33 +109,33 @@ def main():
     out_csv = ROOT / "results" / "live_multi_resource_experiment.csv"
     all_rows = []
 
-    print("Resetting aggressor deployments...")
-    reset_deployments()
+    print("Resetting ledger-analytics-service to idle...")
+    reset_ledger()
+    traffic = ContinuousTrafficGenerator(workers=6, think_time_sec=0.15)
+    traffic.start()
 
     try:
-        print("\n=== PHASE 1: LIVE BASELINE ===")
+        print("\n=== PHASE 1: LIVE BASELINE (4 MICROSERVICES + 4 POSTGRES DBs) ===")
         all_rows.extend(
-            run_phase("baseline", "http://localhost:8000/work/all", max_windows=2, stop_on_recover=False)
+            run_phase("baseline", "http://localhost:8000/api/products?limit=500", max_windows=2, stop_on_recover=False)
         )
 
-        print("\n=== PHASE 2: LIVE CPU INTERFERENCE ===")
-        kubectl("scale", "deployment/iarm-cpu-aggressor", "-n", NAMESPACE, "--replicas=18")
-        kubectl("rollout", "status", "deployment/iarm-cpu-aggressor", "-n", NAMESPACE, "--timeout=120s")
+        print("\n=== PHASE 2: LIVE LEDGER SALES ANALYTICS (CPU CONTENTION) ===")
+        start_ledger_job("cpu", 24)
         all_rows.extend(
-            run_phase("cpu_interference", "http://localhost:8000/work?iterations=1000000", max_windows=10, slo_ms=110.0)
+            run_phase("ledger_cpu_analytics", "http://localhost:8000/api/products?limit=500", max_windows=10, slo_ms=75.0)
         )
-        kubectl("scale", "deployment/iarm-cpu-aggressor", "-n", NAMESPACE, "--replicas=0")
-        time.sleep(3)
+        reset_ledger()
 
-        print("\n=== PHASE 3: LIVE NETWORK INTERFERENCE (WITH FALLBACK ESCALATION) ===")
-        kubectl("scale", "deployment/iarm-network-aggressor", "-n", NAMESPACE, "--replicas=14")
-        kubectl("rollout", "status", "deployment/iarm-network-aggressor", "-n", NAMESPACE, "--timeout=120s")
+        print("\n=== PHASE 3: LIVE LEDGER FEED SYNC (NETWORK + FALLBACK ESCALATION) ===")
+        start_ledger_job("network", 8)
         all_rows.extend(
-            run_phase("network_interference", "http://localhost:8000/work/network?size_kb=8192", max_windows=10, slo_ms=100.0)
+            run_phase("ledger_network_sync", "http://localhost:8000/work/network?size_kb=8192", max_windows=10, slo_ms=95.0)
         )
     finally:
-        print("\nCleaning up aggressor deployments...")
-        reset_deployments()
+        traffic.stop()
+        print("\nResetting ledger-analytics-service...")
+        reset_ledger()
 
     with out_csv.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(all_rows[0].keys()))

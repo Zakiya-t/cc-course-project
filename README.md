@@ -32,12 +32,12 @@ Existing resource-management approaches typically focus on single resources or i
 
 Rather than treating each resource generically, IARM models one specific, measurable kernel-level contention mechanism per resource:
 
-| Resource | Specific Bottleneck Modeled | Telemetry Counters Monitored | Victim Workload | Aggressor Workload |
+| Resource | Specific Bottleneck Modeled | Telemetry Counters Monitored | Victim Workload (`ShopPulse`) | Business Aggressor (`ledger-analytics-service`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **CPU** | **CFS Runqueue Contention / CPU Share Starvation** | `/sys/fs/cgroup/cpu.stat` (`usage_usec` %), `/sys/fs/cgroup/cpu.pressure` (`some avg10`) | `/work` (compute loop) | `stress-ng --cpu` (`iarm-cpu-aggressor`) |
-| **Memory** | **Memory Saturation, Page-Reclaim & Major Page-Fault Thrashing** | `memory.current / memory.max` ratio, `memory.pressure` (`some avg10`), `memory.stat` (`pgmajfault`) | `/work/memory` (page-stride buffer scan) | `stress-ng --vm --vm-keep` (`iarm-memory-aggressor`) |
-| **Disk I/O** | **Synchronous Block Write/Read Bandwidth & IOPS Queue Saturation** | `io.stat` (`rbytes`/`wbytes` MiB/s, `rios`/`wios` IOPS), `io.pressure` (`some avg10`) | `/work/disk` (write + `os.fsync` + read) | `stress-ng --hdd --hdd-opts sync` (`iarm-disk-aggressor`) |
-| **Network** | **Shared Node NIC Egress/Ingress Bandwidth Saturation & Queueing** | `/proc/net/dev` (`rx_bytes`/`tx_bytes` MiB/s, packet drops) | `/work/network` (HTTP payload transfer) | `net_stress.py` HTTP + UDP burst (`iarm-network-aggressor`) |
+| **CPU** | **CFS Runqueue Contention / CPU Share Starvation** | `/sys/fs/cgroup/cpu.stat` (`usage_usec` %), `/sys/fs/cgroup/cpu.pressure` (`some avg10`) | `products-service` & `orders-service` | Sales & dynamic pricing batch analytics (`mode=cpu`) |
+| **Memory** | **Memory Saturation, Page-Reclaim & Major Page-Fault Thrashing** | `memory.current / memory.max` ratio, `memory.pressure` (`some avg10`), `memory.stat` (`pgmajfault`) | `products-service` & `orders-service` | In-memory purchase history aggregation (`mode=memory`) |
+| **Disk I/O** | **Synchronous Block Write/Read Bandwidth & IOPS Queue Saturation** | `io.stat` (`rbytes`/`wbytes` MiB/s, `rios`/`wios` IOPS), `io.pressure` (`some avg10`) | `orders-service` & `payment-service` (`fsync`) | Bulk receipt archive export (`mode=disk`, `os.fsync`) |
+| **Network** | **Shared Node NIC Egress/Ingress Bandwidth Saturation & Queueing** | `/proc/net/dev` (`rx_bytes`/`tx_bytes` MiB/s, packet drops) | `api-gateway` & `orders-service` | Bulk ledger feed replication (`mode=network`) |
 
 ### 3.2 Cluster Topology & Isolation Design
 
@@ -95,21 +95,23 @@ E:\IARM
 │   ├── reasoner.py                          # Root-cause diagnosis engine + deterministic fallback
 │   ├── mitigator.py                         # 3-level Kubernetes mitigation & escalation planner
 │   ├── dashboard.py                         # FastAPI backend + interactive web UI (:8090)
+│   ├── traffic_generator.py                 # Continuous concurrent user traffic (Browse/Orders/Checkout)
 │   ├── run_live_experiment.py               # Automated live Kind cluster experiment runner
 │   ├── evaluate_multi_resource.py           # 6-scenario multi-resource benchmark (SimCluster)
 │   └── test_detector.py                     # Unit & API test suite (9 tests)
 ├── kubernetes/
 │   ├── priority-classes.yaml                # iarm-victim-high (100000) & iarm-aggressor-low (1000)
-│   ├── victim-deployment.yaml               # Victim pod pinned to worker2
-│   ├── victim-service.yaml                  # ClusterIP service on port 8000
-│   ├── cpu-aggressor.yaml                   # CPU aggressor deployment
-│   ├── memory-aggressor.yaml                # Memory aggressor deployment
-│   ├── disk-aggressor.yaml                  # Disk I/O aggressor deployment
-│   ├── network-aggressor.yaml               # Network aggressor deployment
+│   ├── ecommerce-databases.yaml             # 4 separate Postgres 16 DBs (products, orders, payments, ledger)
+│   ├── ecommerce-microservices.yaml         # api-gateway + products + orders + payment + ledger-analytics
+│   ├── victim-deployment.yaml               # Legacy single-pod baseline YAML
+│   ├── victim-service.yaml                  # Legacy service YAML
 │   └── agent-rbac-deployment.yaml           # In-cluster RBAC + self-healing livenessProbe YAML
-├── workloads/
-│   ├── victim/                              # FastAPI victim app (main.py, Dockerfile, requirements.txt)
-│   └── aggressors/                          # CPU, Memory, Disk, Network stress Dockerfiles
+├── services/
+│   ├── api_gateway/                         # Storefront UI & gateway (:8000)
+│   ├── products_service/                    # Catalog & stock microservice (:8001 -> products-db)
+│   ├── orders_service/                      # Checkout & order microservice (:8002 -> orders-db)
+│   ├── payment_service/                     # Payment microservice (:8003 -> payments-db)
+│   └── ledger_analytics_service/            # Ledger & analytics business service (:8004 -> ledger-db)
 └── results/                                 # Recorded baseline, live & benchmark CSV results
 ```
 
@@ -123,13 +125,13 @@ E:\IARM
 - **OS / Kernel / Runtime:** `Debian GNU/Linux 13 (trixie)`, Kernel `6.18.33.2-microsoft-standard-WSL2` (`amd64`), `containerd://2.3.4`
 
 ### 5.2 Pod Resource Configuration
-| Deployment | PriorityClass | Requests (CPU / RAM) | Limits (CPU / RAM) | Node Selector |
+| Deployment | PriorityClass | Requests (CPU / RAM) | Limits (CPU / RAM) | Database Owned |
 | :--- | :--- | :--- | :--- | :--- |
-| `iarm-victim` | `iarm-victim-high` (`100000`) | `200m` / `128Mi` | `1000m` / `512Mi` | `iarm.dev/worker: two` |
-| `iarm-cpu-aggressor` | *(default `0`)* | `500m` / `128Mi` | `1000m` / `256Mi` | `iarm.dev/worker: two` |
-| `iarm-memory-aggressor` | `iarm-aggressor-low` (`1000`) | `100m` / `192Mi` | `500m` / `256Mi` | `iarm.dev/worker: two` |
-| `iarm-disk-aggressor` | `iarm-aggressor-low` (`1000`) | `100m` / `128Mi` | `500m` / `256Mi` | `iarm.dev/worker: two` |
-| `iarm-network-aggressor` | `iarm-aggressor-low` (`1000`) | `100m` / `64Mi` | `500m` / `128Mi` | `iarm.dev/worker: two` |
+| `api-gateway` | `iarm-victim-high` (`100000`) | `150m` / `96Mi` | `1000m` / `256Mi` | *(routes to services)* |
+| `products-service` | `iarm-victim-high` (`100000`) | `100m` / `96Mi` | `500m` / `256Mi` | `products-db` (`postgres:16-alpine`) |
+| `orders-service` | `iarm-victim-high` (`100000`) | `100m` / `96Mi` | `500m` / `256Mi` | `orders-db` (`postgres:16-alpine`) |
+| `payment-service` | `iarm-victim-high` (`100000`) | `100m` / `96Mi` | `500m` / `256Mi` | `payments-db` (`postgres:16-alpine`) |
+| `ledger-analytics-service` | `iarm-aggressor-low` (`1000`) | `100m` / `128Mi` | `16000m` / `900Mi` | `ledger-db` (`postgres:16-alpine`) |
 
 ### 5.3 Detector Thresholds (`MultiResourceInterferenceDetector`)
 - **Latency SLO:** `120.0 ms` default (`115.0 ms` in dashboard live mode; `100–110 ms` in live experiment script)
@@ -185,24 +187,22 @@ python controller/evaluate_multi_resource.py
 
 | Experiment / Source | Condition | Victim Latency Before | Agent Detection & Action | Victim Latency After | Reduction |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Live CPU Prototype** (`final_cpu_experiment.csv`) | `0` vs `24` CPU pods → `8` pods | `50.14 ms` baseline → `236.61 ms` | `CPU_INTERFERENCE` → scaled to `8` pods | `63.67 ms` | `-73.1%` |
-| **Live Multi-Resource Script** (`live_multi_resource_experiment.csv`) | `18` `iarm-cpu-aggressor` pods | `26.89–27.52 ms` baseline → `143.77 ms` | `CPU` (`26.965`) → Level 1 `CPU_QUOTA_THROTTLE` (`250m`) | `68.59 ms` | `-52.3%` |
-| **Live Dashboard Run** (observed UI) | `18` `iarm-cpu-aggressor` pods | Peak `435.3 ms` | `CPU` (`8.99` post-cap, `449.3%`) → Level 1 `CPU_QUOTA_THROTTLE` (`250m`) | `67.9 ms` | `-84.4%` |
-| **Live Network + Fallback** (`live_multi_resource_experiment.csv`) | `14` `iarm-network-aggressor` pods | `139.91 ms` (Network score `16.483`) | `NETWORK` → Level 1 (`10M`) → **Level 2 Isolate** → **Level 3 Scale (`14→4→1`)** | Network score `16.483 → 0.0` (`113.32 ms`) | Contention eliminated |
+| **Live 4-Microservice Baseline → Ledger CPU Analytics** (`live_multi_resource_experiment.csv`) | `ledger-analytics-service` running `24`-worker CPU job | `37.88–39.53 ms` baseline → `157.08 ms` | `CPU` (`28.955`) → Level 1 `CPU_QUOTA_THROTTLE` (`250m`) | `44.77 ms` (`RECOVERED`) | `-71.5%` |
+| **Live Ledger Feed Sync + Level 2 Fallback** (`live_multi_resource_experiment.csv`) | `ledger-analytics-service` running `8`-worker Network sync | `144.11 ms` (Network score `19.307`) | `NETWORK` → Level 1 (`10M`) → **Level 2 `NODE_ISOLATION_RESCHEDULE`** (`worker`) | `86.62 ms` (`RECOVERED`, Network `0.0`) | `-39.9%` |
 
 ### 8.2 Multi-Resource 6-Scenario Benchmark (`results/multi_resource_results.csv`)
 
 | Scenario | Peak Latency | Post-Mitigation Latency | Reduction | Detected Primary | Executed Strategy (Level) | Recovered |
 | :--- | :---: | :---: | :---: | :--- | :--- | :---: |
-| `cpu_only` | `249.30 ms` | `75.06 ms` | **69.9%** | `CPU` | `CPU_QUOTA_THROTTLE` (Level 1) | Yes |
-| `memory_only` | `194.50 ms` | `52.38 ms` | **73.1%** | `MEMORY` | `MEMORY_CAP_AND_REDUCE` (Level 1) | Yes |
-| `disk_io_only` | `248.90 ms` | `71.06 ms` | **71.5%** | `DISK_IO` | `DISK_IO_ISOLATE_AND_THROTTLE` (Level 1) | Yes |
-| `network_only` | `213.70 ms` | `75.66 ms` | **64.6%** | `NETWORK` | `NETWORK_BANDWIDTH_CAP` (Level 1) | Yes |
-| `multi_cpu_and_disk` | `446.90 ms` | `94.82 ms` | **78.8%** | `CPU` then `DISK_IO` | Throttled CPU, then `DISK_IO_ISOLATE_AND_THROTTLE` | Yes |
-| `disk_with_fallback_escalation` | `248.90 ms` | `51.30 ms` | **79.4%** | `DISK_IO` | `NODE_ISOLATION_RESCHEDULE` (Level 2) | Yes |
+| `cpu_only` | `245.30 ms` | `67.19 ms` | **72.6%** | `CPU` | `CPU_QUOTA_THROTTLE` (Level 1) | Yes |
+| `memory_only` | `194.50 ms` | `51.85 ms` | **73.3%** | `MEMORY` | `MEMORY_CAP_AND_REDUCE` (Level 1) | Yes |
+| `disk_io_only` | `246.70 ms` | `86.80 ms` | **64.8%** | `DISK_IO` | `DISK_IO_ISOLATE_AND_THROTTLE` (Level 1) | Yes |
+| `network_only` | `218.45 ms` | `76.71 ms` | **64.9%** | `NETWORK` | `NETWORK_BANDWIDTH_CAP` (Level 1) | Yes |
+| `multi_cpu_and_disk` | `440.30 ms` | `102.29 ms` | **76.8%** | `CPU` | `CPU_QUOTA_THROTTLE` (Level 1) | Yes |
+| `disk_with_fallback_escalation` | `246.70 ms` | `49.50 ms` | **79.9%** | `DISK_IO` | `NODE_ISOLATION_RESCHEDULE` (Level 2) | Yes |
 
 ### 8.3 Automated Verification
-- **`python -m unittest discover -s controller -v`:** **9 / 9 tests passing** (CPU detection, Memory/Disk/Network detection, LLM failure fallback, Level 1→2 escalation recovery, and FastAPI dashboard lifecycle).
+- **`python -m unittest discover -s controller -v`:** **12 / 12 tests passing** (CPU detection, Memory/Disk/Network detection, LLM failure fallback, Level 1→2 escalation recovery, 4-microservice + 4-DB integration, traffic generator, and FastAPI dashboard lifecycle).
 
 ---
 
