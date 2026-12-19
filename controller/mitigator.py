@@ -143,8 +143,8 @@ class MitigationPlanner:
                 "deployment": deployment,
                 "resource": resource,
                 "description": (
-                    f"Level 1 (CPU): Throttle '{deployment}' CPU limit to 250m "
-                    f"(requests 100m) to stop CFS runqueue starvation."
+                    f"Level 1 (CPU): Gracefully throttle '{deployment}' CPU limit to 500m "
+                    f"(requests 150m) so batch continues without starving Victim."
                 ),
                 "patch": {
                     "spec": {
@@ -154,8 +154,8 @@ class MitigationPlanner:
                                     {
                                         "name": container_name,
                                         "resources": {
-                                            "requests": {"cpu": "100m"},
-                                            "limits": {"cpu": "250m"},
+                                            "requests": {"cpu": "150m"},
+                                            "limits": {"cpu": "500m"},
                                         },
                                     }
                                 ]

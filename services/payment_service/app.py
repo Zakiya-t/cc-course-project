@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from pathlib import Path
 from time import perf_counter
 import os
 import platform
@@ -26,24 +27,27 @@ def _connect():
     return sqlite3.connect(path, check_same_thread=False)
 
 
+def _apply_schema(cur):
+    sql = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+    for stmt in sql.split(";"):
+        stmt = stmt.strip()
+        if stmt:
+            cur.execute(stmt)
+
+
 def init_db(retries=20, delay=2.0):
     last_err = None
     for _ in range(retries):
         try:
             conn = _connect()
             cur = conn.cursor()
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS payments (
-                    id TEXT PRIMARY KEY,
-                    order_id TEXT NOT NULL,
-                    customer_name TEXT NOT NULL,
-                    amount REAL NOT NULL,
-                    status TEXT NOT NULL,
-                    created_at REAL NOT NULL
-                )
-                """
-            )
+            _apply_schema(cur)
+            conn.commit()
+            try:
+                cur.execute("ALTER TABLE payments ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'UPI'")
+                conn.commit()
+            except Exception:
+                conn.rollback()
             conn.commit()
             cur.close()
             conn.close()
@@ -67,6 +71,7 @@ class ChargeRequest(BaseModel):
     order_id: str
     customer_name: str
     amount: float
+    payment_method: str = "UPI"
 
 
 @app.get("/health")
@@ -85,8 +90,8 @@ def charge_payment(req: ChargeRequest):
         cur = conn.cursor()
         ph = "%s" if IS_POSTGRES else "?"
         cur.execute(
-            f"INSERT INTO payments (id, order_id, customer_name, amount, status, created_at) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
-            (payment_id, req.order_id, req.customer_name, round(req.amount, 2), "APPROVED", now),
+            f"INSERT INTO payments (id, order_id, customer_name, amount, payment_method, status, created_at) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
+            (payment_id, req.order_id, req.customer_name, round(req.amount, 2), req.payment_method, "APPROVED", now),
         )
         conn.commit()
         cur.close()
@@ -95,7 +100,7 @@ def charge_payment(req: ChargeRequest):
 
     # Synchronous payment audit receipt (block I/O sensitive)
     with open(AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
-        f.write(f"{now:.3f},{payment_id},{req.order_id},{req.amount:.2f},APPROVED\n")
+        f.write(f"{now:.3f},{payment_id},{req.order_id},{req.payment_method},{req.amount:.2f},APPROVED\n")
         f.flush()
         os.fsync(f.fileno())
 
@@ -104,6 +109,7 @@ def charge_payment(req: ChargeRequest):
         "payment_id": payment_id,
         "order_id": req.order_id,
         "amount": round(req.amount, 2),
+        "payment_method": req.payment_method,
         "status": "APPROVED",
         "processing_time_seconds": perf_counter() - start,
         "hostname": platform.node(),
@@ -118,7 +124,7 @@ def list_payments(limit: int = Query(default=20, le=200)):
         cur = conn.cursor()
         ph = "%s" if IS_POSTGRES else "?"
         cur.execute(
-            f"SELECT id, order_id, customer_name, amount, status, created_at FROM payments ORDER BY created_at DESC LIMIT {ph}",
+            f"SELECT id, order_id, customer_name, amount, payment_method, status, created_at FROM payments ORDER BY created_at DESC LIMIT {ph}",
             (limit,),
         )
         cols = [d[0] for d in cur.description]

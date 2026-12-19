@@ -401,19 +401,29 @@ def collect_multi_resource_observation(victim_url=MULTI_VICTIM_URL):
     total_disk_iops = 0.0
     total_net_mb_s = 0.0
 
-    # Aggregate PSI & faults across all foreground microservice pods on victim_node
+    # Aggregate Victim metrics, PSI & faults across all foreground microservice pods on victim_node
     max_cpu_psi = 0.0
     max_mem_psi = 0.0
     max_io_psi = 0.0
     fg_majfault_delta = 0
     total_net_drops = 0
+    fg_cpu_pct = 0.0
+    fg_mem_ratio = 0.0
+    fg_disk_mb_s = 0.0
+    fg_net_mb_s = 0.0
 
     for name, (_p, s2) in fg_second.items():
         max_cpu_psi = max(max_cpu_psi, s2["cpu_psi_avg10"])
         max_mem_psi = max(max_mem_psi, s2["mem_psi_avg10"])
         max_io_psi = max(max_io_psi, s2["io_psi_avg10"])
+        fg_mem_ratio = max(fg_mem_ratio, s2["mem_ratio"])
         if name in fg_first:
             s1 = fg_first[name][1]
+            fg_elapsed = s2["time"] - s1["time"]
+            if fg_elapsed > 0:
+                fg_cpu_pct += max(0.0, (s2["cpu_usage_usec"] - s1["cpu_usage_usec"]) / fg_elapsed / 10000.0)
+                fg_disk_mb_s += max(0.0, (s2["io_bytes"] - s1["io_bytes"]) / fg_elapsed / (1024 * 1024))
+                fg_net_mb_s += max(0.0, (s2["net_bytes"] - s1["net_bytes"]) / fg_elapsed / (1024 * 1024))
             fg_majfault_delta += max(0, s2["mem_majfault"] - s1["mem_majfault"])
             total_net_drops += max(0, s2["net_drops"] - s1["net_drops"])
 
@@ -480,6 +490,12 @@ def collect_multi_resource_observation(victim_url=MULTI_VICTIM_URL):
         "network": {
             "aggressor_net_mb_s": total_net_mb_s,
             "packet_drops_delta": total_net_drops,
+        },
+        "victim": {
+            "cpu_percent": fg_cpu_pct,
+            "memory_ratio": fg_mem_ratio,
+            "disk_mb_s": fg_disk_mb_s,
+            "net_mb_s": fg_net_mb_s,
         },
         "aggressor_profiles": list(by_deployment.values()),
     }

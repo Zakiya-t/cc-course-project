@@ -34,12 +34,14 @@ class IARMAgent:
         mitigator=None,
         observation_fn=None,
         verify_grace_windows=3,
+        auto_mitigate=True,
     ):
         self.detector = detector or MultiResourceInterferenceDetector()
         self.reasoner = reasoner or InterferenceReasoner()
         self.mitigator = mitigator or MitigationPlanner()
         self.observation_fn = observation_fn or collect_multi_resource_observation
         self.verify_grace_windows = verify_grace_windows
+        self.auto_mitigate = auto_mitigate
 
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
@@ -79,6 +81,7 @@ class IARMAgent:
             return {
                 "state": self.state,
                 "running": self.running,
+                "auto_mitigate": self.auto_mitigate,
                 "mitigation_applied": self.mitigation_applied,
                 "window": self.window,
                 "last_observation": self.last_observation,
@@ -161,15 +164,21 @@ class IARMAgent:
                 self.active_culprit_reasoning = reasoning
 
             self.log(reasoning["summary"], "ROOT_CAUSE_REASONING")
-            action = self.mitigator.execute(reasoning)
+            if self.auto_mitigate:
+                action = self.mitigator.execute(reasoning)
 
-            with self.lock:
-                self.mitigation_applied = True
-                self.windows_since_mitigation = 0
-                self.last_action = action
-                self.state = "VERIFYING_RECOVERY"
+                with self.lock:
+                    self.mitigation_applied = True
+                    self.windows_since_mitigation = 0
+                    self.last_action = action
+                    self.state = "VERIFYING_RECOVERY"
 
-            self.log(action["description"], "MITIGATION_APPLIED")
+                self.log(action["description"], "MITIGATION_APPLIED")
+            else:
+                self.log(
+                    "Monitor-only mode: auto-mitigation is OFF (interference remains active).",
+                    "MONITOR_ONLY",
+                )
 
         elif self.mitigation_applied:
             if observation["latency_ms"] <= self.detector.latency_slo_ms:

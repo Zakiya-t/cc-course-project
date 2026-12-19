@@ -1,9 +1,11 @@
 from contextlib import asynccontextmanager
+from pathlib import Path
 from time import perf_counter
 import json
 import os
 import platform
 import sqlite3
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -31,27 +33,31 @@ def _connect():
     return sqlite3.connect(path, check_same_thread=False)
 
 
+def _apply_schema(cur):
+    sql = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+    for stmt in sql.split(";"):
+        stmt = stmt.strip()
+        if stmt:
+            cur.execute(stmt)
+
+
 def init_db(retries=20, delay=2.0):
     last_err = None
     for _ in range(retries):
         try:
             conn = _connect()
             cur = conn.cursor()
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS orders (
-                    id TEXT PRIMARY KEY,
-                    product_id INTEGER NOT NULL,
-                    product_name TEXT NOT NULL,
-                    quantity INTEGER NOT NULL,
-                    total_amount REAL NOT NULL,
-                    payment_id TEXT NOT NULL,
-                    customer_name TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    created_at REAL NOT NULL
-                )
-                """
-            )
+            _apply_schema(cur)
+            conn.commit()
+            for col_sql in (
+                "ALTER TABLE orders ADD COLUMN delivery_address TEXT NOT NULL DEFAULT 'Bengaluru 560001'",
+                "ALTER TABLE orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'UPI'",
+            ):
+                try:
+                    cur.execute(col_sql)
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
             conn.commit()
             cur.close()
             conn.close()
@@ -62,10 +68,82 @@ def init_db(retries=20, delay=2.0):
     raise RuntimeError(f"orders-db init failed: {last_err}")
 
 
+def _deliver_ledger_event(order_id: str, customer_name: str, amount: float, category: str = "Order"):
+    if not LEDGER_URL:
+        return True
+    _req = urllib.request.Request(
+        f"{LEDGER_URL}/ledger/record",
+        data=json.dumps({
+            "order_id": order_id,
+            "customer_name": customer_name,
+            "amount": amount,
+            "category": category,
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(_req, timeout=0.8) as _resp:
+        _resp.read()
+    return True
+
+
+def flush_outbox_once(limit: int = 25):
+    if not LEDGER_URL:
+        return 0
+    delivered = 0
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        ph = "%s" if IS_POSTGRES else "?"
+        cur.execute(
+            f"SELECT id, order_id, customer_name, amount, category FROM order_outbox WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT {ph}",
+            (limit,),
+        )
+        rows = cur.fetchall()
+        for oid, ord_id, cname, amt, cat in rows:
+            try:
+                _deliver_ledger_event(ord_id, cname, float(amt), cat)
+                cur.execute(f"UPDATE order_outbox SET status = 'DELIVERED' WHERE id = {ph}", (oid,))
+                conn.commit()
+                delivered += 1
+            except Exception:
+                break
+        cur.close()
+    finally:
+        conn.close()
+    return delivered
+
+
+def _pending_outbox_count():
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM order_outbox WHERE status = 'PENDING'")
+        cnt = int(cur.fetchone()[0])
+        cur.close()
+        return cnt
+    except Exception:
+        return 0
+    finally:
+        conn.close()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    stop_evt = threading.Event()
+
+    def _outbox_worker():
+        while not stop_evt.is_set():
+            try:
+                flush_outbox_once()
+            except Exception:
+                pass
+            stop_evt.wait(1.5)
+
+    threading.Thread(target=_outbox_worker, daemon=True).start()
     yield
+    stop_evt.set()
 
 
 app = FastAPI(title="ShopPulse Orders Service", version="1.0.0", lifespan=lifespan)
@@ -75,6 +153,8 @@ class OrderRequest(BaseModel):
     product_id: int = 1
     quantity: int = 1
     customer_name: str = "online-shopper"
+    delivery_address: str = "Bengaluru, Karnataka"
+    payment_method: str = "UPI"
 
 
 def _post_json(url: str, payload: dict):
@@ -118,43 +198,65 @@ def create_order(req: OrderRequest):
     t_pay = perf_counter()
     pay = _post_json(
         f"{PAYMENT_URL}/payments/charge",
-        {"order_id": order_id, "customer_name": req.customer_name, "amount": total_amount},
+        {
+            "order_id": order_id,
+            "customer_name": req.customer_name,
+            "amount": total_amount,
+            "payment_method": req.payment_method,
+        },
     )
     payment_ms = (perf_counter() - t_pay) * 1000.0
 
-    # 3. Persist order in orders-db
+    # 3. Persist order + transactional outbox event atomically in orders-db
     t_db = perf_counter()
     now = time.time()
+    outbox_id = f"OUT-{uuid.uuid4().hex[:10].upper()}"
     conn = _connect()
     try:
         cur = conn.cursor()
         ph = "%s" if IS_POSTGRES else "?"
         cur.execute(
-            f"INSERT INTO orders (id, product_id, product_name, quantity, total_amount, payment_id, customer_name, status, created_at) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
-            (order_id, req.product_id, prod["name"], qty, total_amount, pay["payment_id"], req.customer_name, "CONFIRMED", now),
+            f"INSERT INTO orders (id, product_id, product_name, quantity, total_amount, payment_id, customer_name, delivery_address, payment_method, status, created_at) "
+            f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
+            (
+                order_id,
+                req.product_id,
+                prod["name"],
+                qty,
+                total_amount,
+                pay["payment_id"],
+                req.customer_name,
+                req.delivery_address,
+                req.payment_method,
+                "CONFIRMED",
+                now,
+            ),
         )
+        if LEDGER_URL:
+            cur.execute(
+                f"INSERT INTO order_outbox (id, order_id, customer_name, amount, category, status, created_at) "
+                f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
+                (outbox_id, order_id, req.customer_name, total_amount, "Order", "PENDING", now),
+            )
         conn.commit()
         cur.close()
     finally:
         conn.close()
     db_ms = (perf_counter() - t_db) * 1000.0
 
-    # 4. Best-effort async-like audit record in ledger-analytics-service (never blocks checkout if throttled)
+    # 4. Immediate relay attempt; outbox background worker retries if Ledger is restarting/throttled
     if LEDGER_URL:
         try:
-            _req = urllib.request.Request(
-                f"{LEDGER_URL}/ledger/record",
-                data=json.dumps({
-                    "order_id": order_id,
-                    "customer_name": req.customer_name,
-                    "amount": total_amount,
-                    "category": "Order",
-                }).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(_req, timeout=0.6) as _resp:
-                _resp.read()
+            _deliver_ledger_event(order_id, req.customer_name, total_amount, "Order")
+            conn2 = _connect()
+            try:
+                cur2 = conn2.cursor()
+                ph = "%s" if IS_POSTGRES else "?"
+                cur2.execute(f"UPDATE order_outbox SET status = 'DELIVERED' WHERE id = {ph}", (outbox_id,))
+                conn2.commit()
+                cur2.close()
+            finally:
+                conn2.close()
         except Exception:
             pass
 
@@ -165,6 +267,8 @@ def create_order(req: OrderRequest):
         "quantity": qty,
         "total_amount": total_amount,
         "payment_id": pay["payment_id"],
+        "delivery_address": req.delivery_address,
+        "payment_method": req.payment_method,
         "status": "CONFIRMED",
         "latency_breakdown_ms": {
             "products_service": round(products_ms, 2),
@@ -184,7 +288,7 @@ def list_orders(limit: int = Query(default=20, le=200)):
         cur = conn.cursor()
         ph = "%s" if IS_POSTGRES else "?"
         cur.execute(
-            f"SELECT id, product_id, product_name, quantity, total_amount, payment_id, customer_name, status, created_at FROM orders ORDER BY created_at DESC LIMIT {ph}",
+            f"SELECT id, product_id, product_name, quantity, total_amount, payment_id, customer_name, delivery_address, payment_method, status, created_at FROM orders ORDER BY created_at DESC LIMIT {ph}",
             (limit,),
         )
         cols = [d[0] for d in cur.description]
@@ -196,6 +300,7 @@ def list_orders(limit: int = Query(default=20, le=200)):
     return {
         "service": "orders-service",
         "count": len(rows),
+        "outbox_pending": _pending_outbox_count(),
         "orders": rows,
         "processing_time_seconds": perf_counter() - start,
     }

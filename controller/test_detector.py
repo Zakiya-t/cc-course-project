@@ -192,6 +192,16 @@ class TestDashboardAPI(unittest.TestCase):
     def test_dashboard_html_and_simulation_lifecycle(self):
         html = index()
         self.assertIn("IARM: ShopPulse E-Commerce Multi-Resource Agent", html)
+        self.assertIn("Start Live K8s Agent", html)
+        self.assertIn("Start / Apply Traffic", html)
+        self.assertIn("Start Real Batch Job", html)
+        self.assertIn("Records to process", html)
+        self.assertIn("Stage A / B / C Scientific Proof", html)
+        self.assertIn("Score:", html)
+        self.assertIn("Verified Pod Node", html)
+        self.assertIn("Ledger Records (ledger-db)", html)
+        self.assertNotIn("Simulation Mode", html)
+        self.assertIn("Agent Auto-Fix: ON", html)
 
         dc = DashboardController()
         st = dc.start_agent(mode="simulate")
@@ -200,6 +210,15 @@ class TestDashboardAPI(unittest.TestCase):
         time.sleep(0.2)
         st_after = dc.status()
         self.assertGreater(st_after["traffic"]["total_requests"], 0)
+
+        pol = dc.configure_agent(auto_mitigate=False)
+        self.assertFalse(pol["agent"]["auto_mitigate"])
+        tr = dc.start_traffic(workers=10, slo_ms=120.0)
+        self.assertEqual(tr["traffic"]["workers"], 10)
+        self.assertEqual(tr["slo_ms"], 120.0)
+        agg = dc.configure_aggressor(mode="cpu", workers=16, records=50000, replicas=1)
+        self.assertIn("CPU", agg["last_trigger_message"])
+        dc.stop_traffic()
 
         trig = dc.trigger_scenario("disk")
         self.assertIn("DISK", trig["last_trigger_message"])
@@ -211,6 +230,47 @@ class TestDashboardAPI(unittest.TestCase):
         sim_res = api_agent_start(mode="simulate")
         self.assertEqual(sim_res["mode"], "simulate")
         api_agent_stop()
+
+    def test_live_start_and_stop_preserve_existing_traffic_and_slo(self):
+        dc = DashboardController()
+        dc.ensure_port_forward = lambda: {"status": "already_active", "port": 8000}
+        dc.get_k8s_deployments = lambda: {"available": True, "items": []}
+        dc._get_gateway_summary = lambda: None
+        dc._get_ledger_job_status = lambda: {"active_mode": "idle", "alive_workers": 0, "records_processed": 0}
+        dc._get_ledger_total_count = lambda: 200
+        dc.traffic_gen.start = lambda: setattr(dc.traffic_gen, "running", True)
+        dc.traffic_gen.stop = lambda: setattr(dc.traffic_gen, "running", False)
+
+        dc.start_traffic(workers=8, slo_ms=145.0)
+        dc.history.append({"time": "12:00:00", "latency_ms": 188.4})
+        dc.passive_det_eval.positive_streak = 1
+
+        # Avoid real kubectl inside background agent loop
+        dc.agent.stop()
+        with dc.lock:
+            dc._collect_live_with_traffic = lambda: {
+                "latency_ms": 188.4,
+                "colocated": True,
+                "victim_node": "iarm-worker2",
+                "colocated_aggressors": 1,
+                "cpu": {"aggressor_cpu_percent": 10.0, "pressure_avg10": 0.1},
+                "memory": {"aggressor_memory_ratio": 0.1, "pressure_avg10": 0.0, "victim_major_faults_delta": 0},
+                "disk": {"aggressor_disk_mb_s": 0.0, "aggressor_iops": 0.0, "pressure_avg10": 0.0},
+                "network": {"aggressor_net_mb_s": 0.0, "packet_drops_delta": 0},
+                "victim": {"cpu_percent": 5.0, "memory_ratio": 0.1, "disk_mb_s": 0.0, "net_mb_s": 0.0},
+                "aggressor_profiles": [],
+            }
+        started = dc.start_agent(mode="live")
+        self.assertTrue(started["traffic"]["running"])
+        self.assertEqual(started["traffic"]["workers"], 8)
+        self.assertEqual(started["slo_ms"], 145.0)
+        self.assertGreaterEqual(len(started["history"]), 1)
+
+        stopped = dc.stop_agent()
+        self.assertFalse(stopped["agent"]["running"])
+        self.assertTrue(stopped["traffic"]["running"])
+        dc.stop_traffic()
+        self.assertFalse(dc.traffic_gen.running)
 
 
 class TestShopPulseECommerceAndTraffic(unittest.TestCase):
@@ -263,28 +323,56 @@ class TestShopPulseECommerceAndTraffic(unittest.TestCase):
 
             prods = prod_mod.list_products(limit=5)
             self.assertEqual(prods["count"], 5)
+            self.assertGreaterEqual(prods["items"][0]["price"], 200.0)
+            self.assertNotIn("ShopPulse Product #", prods["items"][0]["name"])
 
             order_res = ord_mod.create_order(
-                ord_mod.OrderRequest(product_id=1, quantity=2, customer_name="bob")
+                ord_mod.OrderRequest(
+                    product_id=1,
+                    quantity=2,
+                    customer_name="Aarav",
+                    delivery_address="MG Road, Bengaluru",
+                    payment_method="UPI",
+                )
             )
             self.assertEqual(order_res["status"], "CONFIRMED")
+            self.assertEqual(order_res["payment_method"], "UPI")
+            self.assertEqual(order_res["delivery_address"], "MG Road, Bengaluru")
             self.assertTrue(order_res["payment_id"].startswith("PAY-"))
 
             led_entry = led_mod.record_ledger(
                 led_mod.LedgerEntryRequest(
                     order_id=order_res["order_id"],
-                    customer_name="bob",
+                    customer_name="Aarav",
                     amount=order_res["total_amount"],
                 )
             )
             self.assertTrue(led_entry["entry_id"].startswith("LDG-"))
-            self.assertGreaterEqual(led_mod.list_ledger(limit=5)["count"], 1)
+            ldg_data = led_mod.list_ledger(limit=5)
+            self.assertGreaterEqual(ldg_data["count"], 1)
+            self.assertGreater(ldg_data["total_revenue"], 0)
+            self.assertTrue(len(ldg_data["category_breakdown"]) >= 1)
 
             orders_list = ord_mod.list_orders(limit=5)
             self.assertEqual(orders_list["count"], 1)
+            self.assertEqual(orders_list["orders"][0]["payment_method"], "UPI")
+            self.assertEqual(orders_list["outbox_pending"], 0)
 
             pays_list = pay_mod.list_payments(limit=5)
             self.assertEqual(pays_list["count"], 1)
+            self.assertEqual(pays_list["payments"][0]["payment_method"], "UPI")
+
+            gw_mod = _load("gateway_app", "api_gateway/app.py")
+            store_html = gw_mod.storefront()
+            self.assertIn("ShopPulse", store_html)
+            self.assertIn("&#8377;", store_html)
+            self.assertIn("http://127.0.0.1:8090", store_html)
+            self.assertIn("Ops Dashboard", store_html)
+            self.assertIn("Ledger Batch Operations", store_html)
+            self.assertIn("showTab('ledger')", store_html)
+            self.assertIn("UPI (GPay / PhonePe / Paytm)", store_html)
+            for forbidden in ("orders-db", "payments-db", "ledger-db", "Store Backoffice", "M.R.P.", "Delivering to", "Everything in", "FREE Delivery"):
+                self.assertNotIn(forbidden, store_html)
 
 
 if __name__ == "__main__":

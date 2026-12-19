@@ -26,7 +26,7 @@ spec:
         iarm.dev/worker: two
       containers:
         - name: products-service
-          image: iarm-products-service:v1
+          image: iarm-products-service:v2
           imagePullPolicy: IfNotPresent
           env:
             - name: DATABASE_URL
@@ -81,7 +81,7 @@ spec:
         iarm.dev/worker: two
       containers:
         - name: payment-service
-          image: iarm-payment-service:v1
+          image: iarm-payment-service:v2
           imagePullPolicy: IfNotPresent
           env:
             - name: DATABASE_URL
@@ -136,7 +136,7 @@ spec:
         iarm.dev/worker: two
       containers:
         - name: orders-service
-          image: iarm-orders-service:v1
+          image: iarm-orders-service:v2
           imagePullPolicy: IfNotPresent
           env:
             - name: DATABASE_URL
@@ -197,7 +197,7 @@ spec:
         iarm.dev/worker: two
       containers:
         - name: ledger-analytics-service
-          image: iarm-ledger-analytics-service:v1
+          image: iarm-ledger-analytics-service:v2
           imagePullPolicy: IfNotPresent
           env:
             - name: DATABASE_URL
@@ -258,7 +258,7 @@ spec:
         iarm.dev/worker: two
       containers:
         - name: api-gateway
-          image: iarm-api-gateway:v1
+          image: iarm-api-gateway:v4
           imagePullPolicy: IfNotPresent
           env:
             - name: PRODUCTS_URL

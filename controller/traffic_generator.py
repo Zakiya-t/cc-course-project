@@ -18,8 +18,8 @@ class ContinuousTrafficGenerator:
     def __init__(
         self,
         base_url="http://localhost:8000",
-        workers=6,
-        think_time_sec=0.15,
+        workers=4,
+        think_time_sec=0.35,
     ):
         self.base_url = base_url.rstrip("/")
         self.workers = workers
@@ -57,18 +57,29 @@ class ContinuousTrafficGenerator:
         with self.lock:
             self.running = False
 
+    def set_workers(self, workers: int):
+        count = max(0, min(int(workers), 30))
+        with self.lock:
+            if self.running and self.workers == count and count > 0:
+                return
+        self.stop()
+        with self.lock:
+            self.workers = count
+        if count > 0:
+            self.start()
+
     def _send_one_request(self):
         roll = random.random()
         start = time.perf_counter()
         error = False
 
         try:
-            if roll < 0.60:
+            if roll < 0.82:
                 kind = "browse"
                 cat = random.choice(["", "Electronics", "Fashion", "Home"])
                 url = f"{self.base_url}/api/products?limit=25&category={cat}"
                 req = urllib.request.Request(url, method="GET")
-            elif roll < 0.85:
+            elif roll < 0.95:
                 kind = "orders"
                 url = f"{self.base_url}/api/orders?limit=20"
                 req = urllib.request.Request(url, method="GET")
@@ -78,7 +89,9 @@ class ContinuousTrafficGenerator:
                 body = json.dumps({
                     "product_id": random.randint(1, 50),
                     "quantity": random.randint(1, 3),
-                    "customer_name": f"shopper-{random.randint(100, 999)}",
+                    "customer_name": f"Customer-{random.randint(100, 999)}",
+                    "delivery_address": random.choice(["Indiranagar, Bengaluru", "Bandra, Mumbai", "Koramangala, Bengaluru", "Hitech City, Hyderabad"]),
+                    "payment_method": random.choice(["UPI", "Card", "NetBanking"]),
                 }).encode("utf-8")
                 req = urllib.request.Request(
                     url,
@@ -103,7 +116,7 @@ class ContinuousTrafficGenerator:
             if error:
                 self.total_errors += 1
             self.endpoint_counts[kind] += 1
-            self.window_samples.append((now, latency_ms, error))
+            self.window_samples.append((now, latency_ms, error, kind))
 
     def _worker_loop(self):
         while not self.stop_event.is_set():
@@ -122,6 +135,7 @@ class ContinuousTrafficGenerator:
             is_running = self.running
 
         latencies = sorted(s[1] for s in recent)
+        browse_lats = sorted(s[1] for s in recent if s[3] == "browse" and not s[2])
         recent_errors = sum(1 for s in recent if s[2])
 
         rps = round(len(recent) / lookback_sec, 1)
@@ -131,6 +145,11 @@ class ContinuousTrafficGenerator:
             if latencies
             else 0.0
         )
+        browse_p95 = (
+            round(browse_lats[min(len(browse_lats) - 1, int(0.95 * len(browse_lats)))], 2)
+            if browse_lats
+            else p95
+        )
         err_pct = round((recent_errors / len(recent)) * 100.0, 2) if recent else 0.0
 
         return {
@@ -139,6 +158,7 @@ class ContinuousTrafficGenerator:
             "rps": rps,
             "p50_latency_ms": p50,
             "p95_latency_ms": p95,
+            "browse_p95_ms": browse_p95,
             "error_rate_percent": err_pct,
             "total_requests": total_req,
             "total_orders": total_ord,

@@ -9,11 +9,11 @@ from typing import Callable, Optional
 
 
 MECHANISM_DESCRIPTIONS = {
-    "CPU": "CFS runqueue contention / CPU share starvation",
-    "MEMORY": "memory pressure, page-cache eviction, and major page-fault thrashing",
-    "DISK_IO": "synchronous block device I/O bandwidth and IOPS queue saturation",
-    "NETWORK": "shared node network interface bandwidth saturation and queueing delay",
-    "MULTI_RESOURCE": "simultaneous multi-resource contention across co-located workloads",
+    "CPU": "CPU scheduler queue contention (Storefront waiting for CPU)",
+    "MEMORY": "RAM pressure and page-fault thrashing",
+    "DISK_IO": "disk write and IOPS queue saturation",
+    "NETWORK": "shared node network bandwidth congestion",
+    "MULTI_RESOURCE": "multiple shared resources overloaded on the same worker node",
 }
 
 RESOURCE_TO_PROFILE_KEY = {
@@ -61,26 +61,25 @@ class InterferenceReasoner:
 
         return [
             (
-                f"CPU (score={scores.get('CPU', 0.0):.2f}): "
-                f"aggressor_cpu={cpu.get('aggressor_cpu_percent', 0.0):.1f}%, "
-                f"victim_cpu_psi_avg10={cpu.get('pressure_avg10', 0.0):.2f}%"
+                f"CPU (Score {scores.get('CPU', 0.0):.2f}): "
+                f"Ledger CPU {cpu.get('aggressor_cpu_percent', 0.0):.1f}% | "
+                f"Victim CPU Wait (PSI) {cpu.get('pressure_avg10', 0.0):.2f}%"
             ),
             (
-                f"Memory (score={scores.get('MEMORY', 0.0):.2f}): "
-                f"aggressor_mem_ratio={mem.get('aggressor_memory_ratio', 0.0):.2f}, "
-                f"victim_mem_psi_avg10={mem.get('pressure_avg10', 0.0):.2f}%, "
-                f"victim_majfault_delta={mem.get('victim_major_faults_delta', 0)}"
+                f"Memory (Score {scores.get('MEMORY', 0.0):.2f}): "
+                f"Ledger RAM {mem.get('aggressor_memory_ratio', 0.0) * 100:.0f}% | "
+                f"Victim RAM Wait (PSI) {mem.get('pressure_avg10', 0.0):.2f}% | "
+                f"Major Faults: {mem.get('victim_major_faults_delta', 0)}"
             ),
             (
-                f"Disk I/O (score={scores.get('DISK_IO', 0.0):.2f}): "
-                f"aggressor_disk={disk.get('aggressor_disk_mb_s', 0.0):.2f} MiB/s, "
-                f"iops={disk.get('aggressor_iops', 0.0):.1f}/s, "
-                f"victim_io_psi_avg10={disk.get('pressure_avg10', 0.0):.2f}%"
+                f"Disk I/O (Score {scores.get('DISK_IO', 0.0):.2f}): "
+                f"Ledger {disk.get('aggressor_disk_mb_s', 0.0):.2f} MiB/s ({disk.get('aggressor_iops', 0.0):.0f} IOPS) | "
+                f"Victim Disk Wait (PSI) {disk.get('pressure_avg10', 0.0):.2f}%"
             ),
             (
-                f"Network (score={scores.get('NETWORK', 0.0):.2f}): "
-                f"aggressor_net={net.get('aggressor_net_mb_s', 0.0):.2f} MiB/s, "
-                f"drops_delta={net.get('packet_drops_delta', 0)}"
+                f"Network (Score {scores.get('NETWORK', 0.0):.2f}): "
+                f"Ledger {net.get('aggressor_net_mb_s', 0.0):.2f} MiB/s | "
+                f"Packet Drops: {net.get('packet_drops_delta', 0)}"
             ),
         ]
 
@@ -92,8 +91,8 @@ class InterferenceReasoner:
                 "culprit_deployment": None,
                 "mechanism": "Normal operation within SLO",
                 "summary": (
-                    f"Victim latency ({observation['latency_ms']:.1f} ms) is within "
-                    f"normal bounds or lacks sustained co-located contention."
+                    f"Storefront response ({observation['latency_ms']:.1f} ms) is healthy "
+                    f"(within {latency_slo_ms:.0f} ms SLO) — no Ledger interference right now."
                 ),
                 "evidence": self._build_evidence_lines(observation, detection),
                 "confidence": 1.0,
@@ -125,10 +124,9 @@ class InterferenceReasoner:
 
         bottleneck_text = ", ".join(active) if active else primary
         summary = (
-            f"Victim latency breached SLO ({latency:.1f} ms > {latency_slo_ms:.1f} ms) "
-            f"on node '{victim_node}' due to {primary} interference ({mechanism}). "
-            f"Root cause: {colocated_count} co-located replica(s) of '{culprit_name}' "
-            f"saturated [{bottleneck_text}]."
+            f"Storefront latency crossed SLO ({latency:.1f} ms > {latency_slo_ms:.1f} ms) "
+            f"on node '{victim_node}' due to {primary} contention ({mechanism}). "
+            f"Culprit: '{culprit_name}' ({colocated_count} pod) overloaded [{bottleneck_text}]."
         )
 
         result = {

@@ -1,3 +1,15 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: products-db-pvc
+  namespace: iarm-workloads
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -9,6 +21,8 @@ metadata:
     iarm.dev/domain: ecommerce
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: products-db
@@ -33,8 +47,13 @@ spec:
               value: postgres
             - name: POSTGRES_PASSWORD
               value: postgres
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
           ports:
             - containerPort: 5432
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
           resources:
             requests:
               cpu: "50m"
@@ -42,6 +61,10 @@ spec:
             limits:
               cpu: "300m"
               memory: "192Mi"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: products-db-pvc
 ---
 apiVersion: v1
 kind: Service
@@ -55,6 +78,18 @@ spec:
     - port: 5432
       targetPort: 5432
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: orders-db-pvc
+  namespace: iarm-workloads
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -66,6 +101,8 @@ metadata:
     iarm.dev/domain: ecommerce
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: orders-db
@@ -90,8 +127,13 @@ spec:
               value: postgres
             - name: POSTGRES_PASSWORD
               value: postgres
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
           ports:
             - containerPort: 5432
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
           resources:
             requests:
               cpu: "50m"
@@ -99,6 +141,10 @@ spec:
             limits:
               cpu: "300m"
               memory: "192Mi"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: orders-db-pvc
 ---
 apiVersion: v1
 kind: Service
@@ -112,6 +158,18 @@ spec:
     - port: 5432
       targetPort: 5432
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: payments-db-pvc
+  namespace: iarm-workloads
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -123,6 +181,8 @@ metadata:
     iarm.dev/domain: ecommerce
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: payments-db
@@ -147,8 +207,13 @@ spec:
               value: postgres
             - name: POSTGRES_PASSWORD
               value: postgres
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
           ports:
             - containerPort: 5432
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
           resources:
             requests:
               cpu: "50m"
@@ -156,6 +221,10 @@ spec:
             limits:
               cpu: "300m"
               memory: "192Mi"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: payments-db-pvc
 ---
 apiVersion: v1
 kind: Service
@@ -169,6 +238,18 @@ spec:
     - port: 5432
       targetPort: 5432
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ledger-db-pvc
+  namespace: iarm-workloads
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -180,6 +261,8 @@ metadata:
     iarm.dev/domain: ecommerce
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: ledger-db
@@ -204,8 +287,13 @@ spec:
               value: postgres
             - name: POSTGRES_PASSWORD
               value: postgres
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
           ports:
             - containerPort: 5432
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
           resources:
             requests:
               cpu: "50m"
@@ -213,6 +301,10 @@ spec:
             limits:
               cpu: "500m"
               memory: "256Mi"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: ledger-db-pvc
 ---
 apiVersion: v1
 kind: Service
